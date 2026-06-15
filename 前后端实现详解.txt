@@ -1,0 +1,537 @@
+================================================================================
+          🎓 校园搭子 (Campus Social) — 前后端实现详解
+================================================================================
+
+>> 先搞清楚一件事：
+   这个项目目前是"纯前端 + Mock 假后端"，没有真正的后端服务器。
+   所有 API 请求都被 Axios 拦截下来，由浏览器内存中的 Mock 系统处理。
+   所以不需要跑任何后端服务，npm run dev 就够了。
+
+================================================================================
+                          第一部分：整体架构总览
+================================================================================
+
+浏览器访问 http://localhost:5173/
+          │
+          ▼
+    ┌─────────────┐
+    │  index.html  │  ← HTML 壳子，加载 /src/main.js
+    └──────┬──────┘
+           ▼
+    ┌─────────────┐
+    │   main.js    │  ← 创建 Vue App，挂载 Router + Pinia
+    └──────┬──────┘
+           ▼
+    ┌─────────────┐
+    │   App.vue    │  ← 根组件，包含 <router-view> 页面切换动画
+    └──────┬──────┘
+           ▼
+    ┌──────────────┐
+    │  Router 路由  │  ← 根据 URL 决定显示哪个页面
+    │  beforeEach  │     检查登录状态，没登录就跳转 /login
+    └──────┬───────┘
+           │
+     ┌─────┴──────────────────────────────┐
+     │                                     │
+     ▼ (没登录)                            ▼ (已登录)
+  /login 或 /register               /app (TabLayout 底部导航)
+     │                                     │
+     └────────── 登录成功 ──────────────────┘
+                                     │
+                          ┌──────────┼──────────┬──────────┬──────────┐
+                          ▼          ▼          ▼          ▼          ▼
+                       智能匹配    搭子广场    活动组队    消息通知    个人中心
+                       MatchView  BuddySquare Activity   Notif     Profile
+
+  每当你操作页面（登录、滑动卡片、发请求...）：
+    页面 ──调用──▶ Store (Pinia) ──调用──▶ API 层 ──Axios请求──▶ Mock 后端 ──返回假数据──▶ Store 更新 ──▶ 页面刷新
+
+
+================================================================================
+                   第二部分："后端" — Mock 假后端怎么实现的
+================================================================================
+
+2.1 核心思路
+────────────────────────────────────────────────────────────────────────────────
+真正的后端应该是一台服务器，接收 HTTP 请求，查数据库，返回 JSON。
+这个项目用一个巧妙的方式模拟了这一切——它劫持了 Axios 的请求，在浏览器里
+完成所有"后端"工作。
+
+关键文件链：
+  src/api/request.js   → 创建 Axios 实例时，把 adapter 替换成 Mock 的
+  src/mock/index.js    → Mock 适配器核心：路由匹配 + 分发处理
+  src/mock/db.js       → 内存数据库：20个假用户、8个活动、通知等
+  src/mock/auth.js     → 登录/注册的具体逻辑
+  src/mock/user.js     → 用户信息的具体逻辑
+  src/mock/match.js    → 智能匹配算法 + 匹配请求逻辑
+  src/mock/buddy.js    → 搭子广场逻辑
+  src/mock/activity.js → 活动增删改查 + 加入/退出
+  src/mock/notification.js → 通知已读/删除等
+
+2.2 第一步：Axios 被"劫持"（src/api/request.js 第 8-14 行）
+────────────────────────────────────────────────────────────────────────────────
+  import { createMockAdapter } from '@/mock/index.js'
+
+  const http = axios.create({
+    baseURL: '/api/v1',          // 所有请求都以 /api/v1 开头
+    timeout: 10000,
+    adapter: createMockAdapter() // ← 关键！替换 Axios 的默认网络请求
+  })
+
+  正常的 Axios 会发真实的 HTTP 请求到网络。
+  但这里把 adapter 换掉了 → Axios 不会真的去联网，而是调用 createMockAdapter 返回的函数。
+
+2.3 第二步：Mock 适配器怎么工作（src/mock/index.js）
+────────────────────────────────────────────────────────────────────────────────
+  createMockAdapter() 返回一个 async 函数，Axios 每次请求都会调用它：
+
+  ① 拿到请求的 URL 和 Method（比如 POST /api/v1/auth/login）
+  ② 模拟网络延迟 200~700ms（delay 函数）
+  ③ 遍历所有注册的路由，正则匹配 URL
+  ④ 找到对应的 handler 函数，调用它
+  ⑤ handler 返回 { status: 200, data: {...} }
+  ⑥ createMockAdapter 把这个结果包装成 Axios 认识的格式返回
+
+  路由注册（共 20+ 个接口）：
+
+  ┌──────────────────┬────────┬─────────────────────────┬──────────────────┐
+  │  接口路径          │  方法   │  处理函数                 │  所属文件          │
+  ├──────────────────┼────────┼─────────────────────────┼──────────────────┤
+  │ /auth/send-code   │ POST   │ handleSendCode           │ mock/auth.js     │
+  │ /auth/register    │ POST   │ handleRegister           │ mock/auth.js     │
+  │ /auth/login       │ POST   │ handleLogin              │ mock/auth.js     │
+  │ /auth/refresh     │ POST   │ handleRefresh            │ mock/auth.js     │
+  │ /user/profile     │ GET    │ handleGetProfile         │ mock/user.js     │
+  │ /user/profile     │ PUT    │ handleUpdateProfile      │ mock/user.js     │
+  │ /user/buddies     │ GET    │ handleGetBuddies         │ mock/user.js     │
+  │ /user/match-history│ GET   │ handleGetMatchHistory    │ mock/user.js     │
+  │ /user/activities  │ GET    │ handleGetMyActivities    │ mock/user.js     │
+  │ /user/settings    │ PUT    │ handleUpdateSettings     │ mock/user.js     │
+  │ /match/preferences│ POST   │ handleSubmitPreferences  │ mock/match.js    │
+  │ /match/candidates │ GET    │ handleGetCandidates      │ mock/match.js    │
+  │ /match/request    │ POST   │ handleSendMatchRequest   │ mock/match.js    │
+  │ /match/request/:id│ PUT    │ handleRespondToMatch     │ mock/match.js    │
+  │ /buddies          │ GET    │ handleGetBuddies         │ mock/buddy.js    │
+  │ /buddies/:id      │ GET    │ handleGetBuddyDetail     │ mock/buddy.js    │
+  │ /buddies/:id/request│ POST │ handleSendBuddyRequest   │ mock/buddy.js    │
+  │ /buddies/request/:id│ PUT  │ handleRespondToBuddyReq  │ mock/buddy.js    │
+  │ /activities       │ GET    │ handleGetActivities      │ mock/activity.js │
+  │ /activities/:id   │ GET    │ handleGetActivityDetail  │ mock/activity.js │
+  │ /activities       │ POST   │ handleCreateActivity     │ mock/activity.js │
+  │ /activities/:id/join│ POST │ handleJoinActivity       │ mock/activity.js │
+  │ /activities/:id/leave│DEL  │ handleLeaveActivity      │ mock/activity.js │
+  │ /notifications     │ GET    │ handleGetNotifications  │ mock/notif.js    │
+  │ /notifications/read-all│PUT│ handleMarkAllRead        │ mock/notif.js    │
+  │ /notifications/:id/read│PUT│ handleMarkAsRead         │ mock/notif.js    │
+  │ /notifications/:id  │ DELETE │ handleDeleteNotification│ mock/notif.js   │
+  │ /notifications/unread│GET   │ handleGetUnreadCount    │ mock/notif.js    │
+  └──────────────────┴────────┴─────────────────────────┴──────────────────┘
+
+2.4 第三步：内存数据库（src/mock/db.js）
+────────────────────────────────────────────────────────────────────────────────
+  这是整个"后端"的核心——一个存在浏览器里的假数据库。
+
+  ┌──────────────────────────────────────────────────────┐
+  │              localStorage (浏览器本地存储)              │
+  │                                                      │
+  │  key: "camm_mock_db"                                  │
+  │  value: {                                            │
+  │    users: [            ← 20个假用户                   │
+  │      { id, nickname, avatar, bio, phone, email,       │
+  │        password, interests, activityTypes,            │
+  │        personalityTags, schedule, contact }            │
+  │    ],                                                │
+  │    activities: [       ← 8个预设活动                   │
+  │      { id, title, description, time, location,        │
+  │        maxParticipants, currentParticipants,          │
+  │        tags, status, createdBy, participants }         │
+  │    ],                                                │
+  │    notifications: [    ← 5条初始通知                   │
+  │      { id, type, title, content, read, relatedId }    │
+  │    ],                                                │
+  │    matchPreferences: {},  ← 用户匹配偏好               │
+  │    matchRequests: [],     ← 匹配请求列表               │
+  │    buddyRequests: [],     ← 搭子请求列表               │
+  │    buddies: {}            ← 好友关系 { userId: [friendIds] } │
+  │  }                                                   │
+  └──────────────────────────────────────────────────────┘
+
+  工作流程：
+    ① 首次加载 → getDefaultDb() 生成假数据
+    ② loadDb() → 先从 localStorage 读取，没有就用默认的
+    ③ 每次操作后 → persist() 把整个 db 写回 localStorage
+    ④ 刷新页面 → 数据还在（存在 localStorage 里）
+
+  注意：localStorage 是浏览器级别的存储，清浏览器缓存就会丢数据。
+       不同浏览器之间数据也不共享。
+
+2.5 举个完整例子：用户登录
+────────────────────────────────────────────────────────────────────────────────
+  ① 用户在 LoginView.vue 填写手机号 + 密码，点"登录"
+  ② LoginView 调用 authStore.login(phone, password)
+  ③ authStore (stores/auth.js) 调用 apiLogin({ phoneOrEmail, password })
+  ④ apiLogin (api/auth.js) 调用 http.post('/auth/login', data)
+  ⑤ Axios 拦截请求，交给 createMockAdapter
+  ⑥ Mock 适配器延迟 300ms，匹配到 POST /auth/login 路由
+  ⑦ 调用 handleLogin (mock/auth.js):
+     - 从 db.users 中查找手机号和密码都匹配的用户
+     - 找到了 → generateToken(userId) 生成假 JWT
+     - 返回 { status: 200, data: { token, user } }
+  ⑧ Mock 适配器包装成 Axios response 格式返回
+  ⑨ response 拦截器 (request.js) 把 response.data 解包返回
+  ⑩ authStore 收到 token 和 user，存到 Pinia + localStorage/sessionStorage
+  ⑪ Router 的 beforeEach 守卫检测到 isAuthenticated = true
+  ⑫ 页面跳转到 /app/match（智能匹配页）
+
+2.6 智能匹配算法（src/mock/match.js — computeCompatibility 函数）
+────────────────────────────────────────────────────────────────────────────────
+  这不是随机匹配！有一套评分逻辑：
+
+  总分 100 分：
+    ┌──────────────────────┬───────┬──────────────────────────────┐
+    │  维度                  │  分值  │  计算方式                      │
+    ├──────────────────────┼───────┼──────────────────────────────┤
+    │  兴趣重叠度            │ 30分  │  共同兴趣数 / 双方兴趣总数       │
+    │  活动类型重叠度        │ 30分  │  共同活动类型 / 双方类型总数     │
+    │  时间安排兼容度        │ 20分  │  关键词匹配（晚上/周末/课余等）   │
+    │  性格标签重叠度        │ 20分  │  共同性格标签 / 双方标签总数     │
+    │  随机扰动              │ ±5分  │  (Math.random() - 0.5) * 10    │
+    └──────────────────────┴───────┴──────────────────────────────┘
+
+  匹配过程：
+    ① 排除自己、已有好友、已有待处理请求的人
+    ② 对每个剩余用户计算匹配度
+    ③ 按分数从高到低排序
+    ④ 取前 20 名作为候选人
+
+2.7 Token 认证是怎么模拟的
+────────────────────────────────────────────────────────────────────────────────
+  真正的 JWT 需要加密签名，这里做了简化：
+
+  generateToken(userId):
+    ① header = base64({"alg":"HS256","typ":"JWT"})
+    ② payload = base64({"sub":userId, "iat":时间戳, "exp":时间戳+1小时})
+    ③ signature = base64("mock_signature_" + userId)
+    ④ 返回 header.payload.signature 三段拼接
+
+  decodeToken(token):
+    ① 按 . 分割成三段
+    ② base64 解码第二段
+    ③ 检查 exp 是否过期 → 过期返回 null
+    ④ 返回 payload 对象
+
+  每次请求通过 extractToken(config) 从 Authorization 头取出 token，
+  解析出 userId，然后用 userId 去 db.users 里查。
+
+
+================================================================================
+                   第三部分："前端" — 页面和组件怎么实现的
+================================================================================
+
+3.1 架构分层
+────────────────────────────────────────────────────────────────────────────────
+  ┌─────────────────────────────────────────────────────────┐
+  │  Views（页面层）                                          │
+  │  LoginView, MatchView, BuddySquareView, ActivityView...  │
+  │  负责：页面布局、组合组件、处理用户交互                       │
+  ├─────────────────────────────────────────────────────────┤
+  │  Components（组件层）                                      │
+  │  MatchCard, BuddyCard, ActivityCard...                   │
+  │  common/BaseButton, BaseModal, BaseLoading, BaseTag...   │
+  │  负责：可复用的 UI 单元                                    │
+  ├─────────────────────────────────────────────────────────┤
+  │  Composables（逻辑层）                                     │
+  │  useSwipe, useToast, useLoading, useInfiniteScroll...    │
+  │  负责：可复用的交互逻辑（Vue 3 组合式 API）                    │
+  ├─────────────────────────────────────────────────────────┤
+  │  Stores（状态层 / Pinia）                                  │
+  │  auth, user, matching, activity, notification            │
+  │  负责：全局数据管理、跨组件共享状态                           │
+  ├─────────────────────────────────────────────────────────┤
+  │  API 层（接口层）                                          │
+  │  api/auth, user, match, buddy, activity, notification    │
+  │  负责：封装所有后端请求                                     │
+  ├─────────────────────────────────────────────────────────┤
+  │  Router（路由层）                                          │
+  │  负责：URL ↔ 页面映射、登录守卫、页面切换动画                 │
+  ├─────────────────────────────────────────────────────────┤
+  │  Utils（工具层）                                           │
+  │  storage, format, validators                             │
+  │  负责：持久化、格式化、校验等通用工具                         │
+  └─────────────────────────────────────────────────────────┘
+
+3.2 Router 路由设计（src/router/index.js）
+────────────────────────────────────────────────────────────────────────────────
+  使用 Hash 模式（createWebHashHistory），URL 长这样：
+    http://localhost:5173/#/app/match
+
+  路由表设计：
+
+  /                          → 重定向到 /app/match
+  /login                     → 登录页（未登录才能访问）
+  /register                  → 注册页（未登录才能访问）
+  /app                       → TabLayout 布局（需登录）
+    ├── /app/match            → 智能匹配（默认子路由）
+    ├── /app/square           → 搭子广场
+    ├── /app/activity         → 活动组队
+    ├── /app/notification     → 消息通知
+    └── /app/profile          → 个人中心
+  /buddy/:id                 → 搭子详情
+  /activity/:id              → 活动详情
+  /activity/create           → 创建活动
+  /profile/edit              → 编辑资料
+  /settings                  → 设置
+  /:pathMatch(.*)*           → 404 页面
+
+  导航守卫 (beforeEach) 逻辑：
+  ┌──────────────────────────────────────────┐
+  │  用户访问一个页面                           │
+  │      │                                    │
+  │      ▼                                    │
+  │  检查 authStore.isAuthenticated           │
+  │      │                                    │
+  │      ├── 是 ──▶ 访问的是 login/register？   │
+  │      │              │                      │
+  │      │              ├── 是 → 重定向到匹配页  │
+  │      │              └── 否 → 放行           │
+  │      │                                    │
+  │      └── 否 ──▶ 访问需要登录的页面？         │
+  │                     │                      │
+  │                     ├── 是 → 重定向到 /login │
+  │                     └── 否 → 放行           │
+  └──────────────────────────────────────────┘
+
+3.3 Pinia Store 状态管理
+────────────────────────────────────────────────────────────────────────────────
+  项目用了 5 个 Store，各管一摊：
+
+  ① authStore (stores/auth.js)
+     - token, user, isAuthenticated, rememberMe
+     - login(), register(), logout(), checkAuth()
+     - token 持久化：勾了"记住我"→ localStorage，否则 → sessionStorage
+
+  ② userStore (stores/user.js)
+     - profile, buddies, matchHistory, myActivities
+     - fetchProfile(), updateProfile(), fetchBuddies()
+
+  ③ matchingStore (stores/matching.js)  ← 你之前遇到 bug 的这个
+     - preferences, candidates[], currentIndex
+     - currentCandidate (计算属性，取 candidates[currentIndex])
+     - nextCard() 把 currentIndex +1，实现卡片切换
+     - sendRequest() 发送匹配请求后自动调用 nextCard()
+
+  ④ activityStore (stores/activity.js)
+     - 活动列表、创建活动、加入/退出活动
+
+  ⑤ notificationStore (stores/notification.js)
+     - 通知列表、未读计数、标记已读
+
+3.4 页面路由懒加载
+────────────────────────────────────────────────────────────────────────────────
+  所有页面都用动态 import：
+    component: () => import('@/views/MatchView.vue')
+
+  好处：首次加载只下载当前页面需要的 JS，切到其他页面时再按需下载。
+  Vite 会自动把每个 import() 拆成独立的 JS 文件。
+
+3.5 组件体系
+────────────────────────────────────────────────────────────────────────────────
+  公共基础组件（src/components/common/）：
+    BaseButton   — 通用按钮（支持 variant: primary/ghost/danger/...）
+    BaseInput    — 输入框
+    BaseModal    — 弹窗（支持 v-model 控制显隐）
+    BaseLoading  — 加载中状态
+    BaseEmpty    — 空数据占位
+    BaseError    — 错误状态 + 重试按钮
+    BaseTag      — 标签
+    BaseBadge    — 徽标（消息数）
+    BaseToast    — 轻提示
+    BaseAvatar   — 头像
+    BaseCard     — 通用卡片容器
+
+  业务组件：
+    MatchCard       — 匹配卡片（支持触摸滑动）
+    MatchPreferences— 匹配偏好设置表单
+    BuddyCard       — 搭子卡片
+    ActivityCard    — 活动卡片
+    ActivityStatusTag— 活动状态标签
+    LoginForm       — 登录表单
+    RegisterForm    — 注册表单
+
+3.6 如何处理加载/空/错误状态（页面三态）
+────────────────────────────────────────────────────────────────────────────────
+  这是前端开发的常见模式，每个数据页面都有三种状态：
+
+  以 MatchView 为例：
+    <BaseLoading v-if="loading && candidates.length === 0" />       ← 加载中
+    <BaseError v-else-if="error && candidates.length === 0" />      ← 出错
+    <BaseEmpty v-else-if="candidates.length === 0" />               ← 空数据
+    <div v-else-if="currentCandidate">                              ← 正常显示
+      卡片内容...
+    </div>
+    <BaseEmpty v-else ... />                                        ← 全部看完
+
+3.7 触摸滑动是怎么实现的（MatchCard 卡片滑动）
+────────────────────────────────────────────────────────────────────────────────
+  MatchCard.vue 自己实现了一套触摸逻辑（没用 useSwipe composable）：
+
+  ① touchstart → 记录手指起始位置
+  ② touchmove → 计算手指水平位移 diffX，更新卡片 translateX + rotate
+     - diffX > 80px  → 显示 ❤️ 喜欢标签
+     - diffX < -80px → 显示 ✕ 跳过标签
+  ③ touchend → 判断：
+     - |diffX| > 100px → isLeaving=true，卡片飞出动画(300ms)，然后 emit('like'/'pass')
+     - |diffX| ≤ 100px → 卡片弹回原位
+
+  之前修复的 bug：卡片飞走后组件复用时 isLeaving 没重置，加 :key 解决。
+
+
+================================================================================
+                   第四部分：数据流完整示例
+================================================================================
+
+  场景：用户在智能匹配页喜欢一个人
+
+  MatchCard.vue（用户向右滑动 > 100px）
+    │  touchend → setTimeout 300ms
+    │  → emit('like')
+    ▼
+  MatchView.vue（handleLike 函数）
+    │  调用 matchingStore.sendRequest(candidate.id)
+    ▼
+  matchingStore (stores/matching.js)
+    │  await sendMatchRequest(userId)  ← API 调用
+    │  成功后 → requestStatus 记录 'pending'
+    │  → nextCard() 把 currentIndex +1
+    │  → currentCandidate 计算属性自动返回下一个候选人
+    ▼
+  api/match.js → http.post('/match/request', { toUserId })
+    │
+    ▼
+  createMockAdapter (mock/index.js)
+    │  延迟 200~700ms
+    │  匹配到 POST /match/request 路由
+    ▼
+  handleSendMatchRequest (mock/match.js)
+    │  ① 从 token 解析出发送者 userId
+    │  ② 检查是否已有待处理请求
+    │  ③ 创建 matchRequest { id, fromUserId, toUserId, status:'pending' }
+    │  ④ push 到 db.matchRequests[]
+    │  ⑤ 给对方创建一条通知
+    │  ⑥ persist() 写入 localStorage
+    │  ⑦ 返回 { status: 201, data: { requestId, status:'pending' } }
+    ▼
+  Mock 适配器包装成 Axios response → response 拦截器解包 → 返回 data
+    │
+    ▼
+  matchingStore → sendRequest 完成 → nextCard()
+    │
+    ▼
+  MatchView 收到新的 currentCandidate
+    │  :key 变了 → Vue 销毁旧 MatchCard → 创建新 MatchCard
+    │  新卡片以 bounceInUp 动画入场
+    ▼
+  用户在屏幕上看到下一张卡片 ✨
+
+
+================================================================================
+                   第五部分：如何把这个项目变成"真前后端分离"
+================================================================================
+
+  当前状态：
+  ┌──────────┐    Axios (Mock adapter)    ┌──────────────┐
+  │  Vue 前端  │ ◄────────────────────────► │  Mock 假后端   │
+  │           │   都在浏览器里跑              │  (localStorage)│
+  └──────────┘                            └──────────────┘
+
+  如果要做成真正的分离架构：
+
+  目标状态：
+  ┌──────────┐   HTTP (真实网络请求)   ┌──────────────┐   SQL查询   ┌──────────┐
+  │  Vue 前端  │ ◄────────────────────► │  后端服务器    │ ◄─────────► │  真数据库  │
+  │           │   JSON over HTTP       │  Node/Java/Go │            │ MySQL/... │
+  └──────────┘                        └──────────────┘            └──────────┘
+
+  迁移步骤（简要）：
+
+  ① 删掉 Mock 层
+     把 request.js 中 adapter: createMockAdapter() 删掉
+     Axios 就会恢复成真正的 HTTP 请求
+
+  ② 搭建后端服务器
+     用 Node.js(Express/Koa) / Java(SpringBoot) / Python(FastAPI) 等
+     实现和现在 Mock handler 一模一样的接口
+
+  ③ 对接真数据库
+     把 db.js 中的内存操作换成 SQL（MySQL/PostgreSQL）
+     users 表、activities 表、match_requests 表等
+
+  ④ 前后端联调
+     后端跑在 localhost:3000（举例）
+     前端 Vite 配置 proxy：
+       server.proxy: { '/api': 'http://localhost:3000' }
+     这样开发时前端请求自动转发到后端，解决跨域问题
+
+  接口规范（现有的 27 个接口路径和方法保持不变）：
+    所有接口都在 /api/v1 下，请求/响应格式和 Mock 返回的一致。
+
+
+================================================================================
+                   第六部分：关键文件索引
+================================================================================
+
+  想改什么功能，直接找对应的文件：
+
+  改页面 UI → src/views/
+    LoginView.vue         登录页
+    RegisterView.vue       注册页
+    MatchView.vue          智能匹配页（卡片滑动）
+    BuddySquareView.vue    搭子广场
+    BuddyDetailView.vue    搭子详情
+    ActivityView.vue       活动列表
+    ActivityDetailView.vue 活动详情
+    ActivityCreateView.vue 创建活动
+    NotificationView.vue   消息通知
+    ProfileView.vue        个人中心
+    ProfileEditView.vue    编辑资料
+    SettingsView.vue       设置
+    NotFoundView.vue       404页面
+
+  改组件 → src/components/
+    common/BaseButton.vue   按钮样式
+    common/BaseModal.vue    弹窗
+    common/BaseLoading.vue  加载动画
+    match/MatchCard.vue     匹配卡片（含滑动逻辑）
+    match/MatchPreferences.vue 偏好设置表单
+
+  改业务逻辑 → src/stores/
+    auth.js        登录/注册逻辑
+    matching.js    匹配逻辑（nextCard、sendRequest）
+    user.js        用户资料逻辑
+
+  改接口 → src/api/ + src/mock/
+    api/match.js   + mock/match.js   匹配相关接口
+    api/auth.js    + mock/auth.js    认证相关接口
+    api/user.js    + mock/user.js    用户相关接口
+
+  改路由 → src/router/index.js
+
+  改全局样式 → src/style.css
+
+  改存储/工具 → src/utils/
+    storage.js    localStorage封装
+    format.js     日期/文本格式化
+    validators.js 表单校验规则
+
+================================================================================
+                              总结
+================================================================================
+
+  这个项目的架构很清晰，是一层一层往上摞的：
+
+    数据库(mock/db.js) → 业务处理(mock/*.js) → 路由分发(mock/index.js)
+    → Axios适配(api/request.js) → API封装(api/*.js)
+    → 状态管理(stores/*.js) → 页面(views/*.vue) → 组件(components/**/*.vue)
+
+  现在你看到的全部功能，每一点数据流转，都是按照这个链路走的。
+  理解了这条链路，你就理解了这个项目的全部。
